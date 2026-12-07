@@ -252,6 +252,7 @@ from __future__ import annotations
 import logging
 import pathlib
 import random
+import threading
 import warnings
 from io import BytesIO
 from typing import (
@@ -307,6 +308,7 @@ if TYPE_CHECKING:
     import typing_extensions as te
 
     import rdflib.query
+    from rdflib.plugins.sparql.scoped import ScopedDatasetView
     from rdflib.plugins.sparql.sparql import Query, Update
 
 _SubjectType = Node
@@ -2518,6 +2520,10 @@ class Dataset(ConjunctiveGraph):
 
         self.default_union = default_union
 
+        # Serialises calls made through scoped views created with
+        # :meth:`Dataset.scoped`; direct dataset access is not guarded.
+        self._scoped_view_lock = threading.RLock()
+
     def __str__(self) -> str:
         pattern = (
             "[a rdflib:Dataset;rdflib:storage " "[a rdflib:Store;rdfs:label '%s']]"
@@ -2660,6 +2666,68 @@ class Dataset(ConjunctiveGraph):
     ) -> Generator[_OptionalIdentifiedQuadType, None, None]:
         """Iterates over all quads in the store"""
         return self.quads((None, None, None, None))
+
+    def scoped(
+        self: _DatasetT,
+        graph_ids: Union[List[URIRef], Tuple[URIRef, ...]],
+    ) -> ScopedDatasetView:
+        """
+        Return a view that may only read and write the given named graphs.
+
+        The view supports :meth:`~rdflib.plugins.sparql.scoped.ScopedDatasetView.query`
+        (SELECT and ASK) and :meth:`~rdflib.plugins.sparql.scoped.ScopedDatasetView.update`
+        (``INSERT DATA``, ``DELETE DATA`` and INSERT/DELETE updates with a
+        WHERE clause).  Fixed graph names and ``GRAPH ?g`` patterns only
+        match named graphs from ``graph_ids`` that currently exist, and the
+        view's default graph is always empty, even when this dataset was
+        created with ``default_union=True``.
+
+        Writes through the view can only target graphs named in
+        ``graph_ids``; inserts may create a named graph that did not exist
+        yet.  Writes to the default graph, to graphs outside the list or to
+        graphs not identified by a :class:`~rdflib.term.URIRef` raise
+        :class:`PermissionError`.
+
+        :param graph_ids: a list or tuple of distinct
+            :class:`~rdflib.term.URIRef` graph identifiers.  The sequence is
+            copied, so mutating it after creating the view has no effect.
+            An empty sequence is allowed and yields a view that sees no
+            named graphs.
+        :raises ValueError: if the dataset is not backed by the in-memory
+            store, or if ``graph_ids`` is not a list or tuple of distinct
+            :class:`~rdflib.term.URIRef` objects, or if it contains the
+            default graph identifier.
+
+        .. versionadded:: 7.2
+        """
+        from rdflib.plugins.sparql.scoped import ScopedDatasetView
+        from rdflib.plugins.stores.memory import Memory
+
+        if not isinstance(self.store, Memory):
+            raise ValueError(
+                "scoped views are only supported for in-memory datasets, "
+                f"not for stores of type {type(self.store).__name__}"
+            )
+        if not isinstance(graph_ids, (list, tuple)):
+            raise ValueError(
+                "graph_ids must be a list or tuple of URIRef graph "
+                f"identifiers, got {type(graph_ids).__name__}"
+            )
+        checked: List[URIRef] = []
+        for graph_id in graph_ids:
+            if not isinstance(graph_id, URIRef):
+                raise ValueError(
+                    "every element of graph_ids must be a URIRef, got "
+                    f"{graph_id!r} of type {type(graph_id).__name__}"
+                )
+            if graph_id == DATASET_DEFAULT_GRAPH_ID:
+                raise ValueError(
+                    "the default graph identifier cannot be part of a scoped view"
+                )
+            if graph_id in checked:
+                raise ValueError(f"graph_ids must not contain duplicates: {graph_id}")
+            checked.append(graph_id)
+        return ScopedDatasetView(self, checked)
 
 
 class QuotedGraph(Graph):
