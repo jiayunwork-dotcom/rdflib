@@ -1,3 +1,14 @@
+## UNRELEASED
+
+* Source tracking for in-memory `Dataset` instances. A dataset created with
+  `Dataset(track_sources=True)` (only supported with the in-memory store and
+  `default_union=False`) records which named source asserted every quad via
+  the new `Dataset.replace_source(name, data)`,
+  `Dataset.update_source(name, text)` and `Dataset.sources_for(quad)` APIs.
+  Retracting one source never removes quads that other sources still assert.
+  All other mutation interfaces raise `PermissionError` while tracking is
+  enabled.
+
 ## 2025-03-29 RELEASE 7.1.4
 
 A tidy-up release with no major updates over 7.1.3. This may be the last 7.x 

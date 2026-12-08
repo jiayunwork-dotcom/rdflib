@@ -20,6 +20,7 @@ graph identifier), results in a :class:`ValueError`.
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
 from rdflib.graph import DATASET_DEFAULT_GRAPH_ID, Dataset
@@ -246,14 +247,26 @@ class ScopedDatasetView:
                 self._execute_operation(snapshot, operation, replay)
             # Every statement succeeded: commit the recorded changes to the
             # underlying dataset, still holding the lock so concurrent view
-            # calls are serialised.
+            # calls are serialised.  A source-tracked dataset refuses
+            # unattributed writes through its store guard, so the replay
+            # runs inside the tracker's bulk commit context.
             dataset = self._dataset
-            for action, graph_id, triple in replay:
-                graph = dataset.graph(graph_id)
-                if action == "add":
-                    graph.add(triple)
-                else:
-                    graph.remove(triple)
+            if getattr(dataset, "_track_sources", False):
+                # A source-tracked dataset refuses unattributed writes
+                # through its store guard, so the replay runs inside the
+                # tracker's bulk commit context.
+                commit_context: contextlib.AbstractContextManager[None] = (
+                    dataset._tracker.bulk()
+                )
+            else:
+                commit_context = contextlib.nullcontext()
+            with commit_context:
+                for action, graph_id, triple in replay:
+                    graph = dataset.graph(graph_id)
+                    if action == "add":
+                        graph.add(triple)
+                    else:
+                        graph.remove(triple)
         return None
 
     # ------------------------------------------------------------------

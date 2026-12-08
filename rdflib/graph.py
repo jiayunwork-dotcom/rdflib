@@ -264,6 +264,7 @@ from typing import (
     Dict,
     Generator,
     Iterable,
+    Iterator,
     List,
     Mapping,
     NoReturn,
@@ -309,6 +310,7 @@ if TYPE_CHECKING:
 
     import rdflib.query
     from rdflib.plugins.sparql.scoped import ScopedDatasetView
+    from rdflib.plugins.sparql.sourced import SourceTracker
     from rdflib.plugins.sparql.sparql import Query, Update
 
 _SubjectType = Node
@@ -2348,6 +2350,43 @@ class ConjunctiveGraph(Graph):
 DATASET_DEFAULT_GRAPH_ID = URIRef("urn:x-rdflib:default")
 
 
+def _restore_tracked_dataset(
+    store: Store,
+    identifier: _ContextIdentifierType,
+    default_context: _ContextType,
+    provenance: Any,
+) -> Dataset:
+    """Rebuild a source-tracked dataset from pickled state.
+
+    The persisted state holds the unwrapped :class:`Memory` store and the
+    source provenance; the write guard and tracker are reconstructed here.
+    """
+    from rdflib.plugins.sparql.sourced import GuardedMemory, SourceTracker
+
+    guarded = GuardedMemory.__new__(GuardedMemory)
+    Store.__init__(guarded)
+    guarded.__dict__["_GuardedMemory__store"] = store
+
+    dataset = Dataset.__new__(Dataset)
+    Graph.__init__(dataset, store=guarded, identifier=identifier)
+    dataset.default_context = default_context
+    dataset.default_union = False
+
+    tracker = SourceTracker.__new__(SourceTracker)
+    tracker._dataset = dataset
+    tracker._lock = threading.RLock()
+    tracker.bulk_active = False
+    source_quads, quad_sources = provenance
+    tracker._source_quads = source_quads
+    tracker._quad_sources = quad_sources
+    guarded.__dict__["_GuardedMemory__tracker"] = tracker
+    tracker._guarded_store = guarded
+    dataset._source_tracker = tracker
+    dataset._track_sources = True
+    dataset._scoped_view_lock = tracker.lock
+    return dataset
+
+
 class Dataset(ConjunctiveGraph):
     """
     An RDFLib Dataset is an object that stores multiple Named Graphs - instances of
@@ -2507,7 +2546,41 @@ class Dataset(ConjunctiveGraph):
         store: Union[Store, str] = "default",
         default_union: bool = False,
         default_graph_base: Optional[str] = None,
+        track_sources: bool = False,
     ):
+        if track_sources:
+            from rdflib.plugins.sparql.sourced import SourceTracker
+            from rdflib.plugins.stores.memory import Memory
+
+            if default_union:
+                raise ValueError(
+                    "source tracking (track_sources=True) requires default_union=False"
+                )
+            if isinstance(store, str):
+                if store != "default" and store != "Memory":
+                    raise ValueError(
+                        "source tracking (track_sources=True) is only "
+                        "supported for the in-memory Memory store, not for "
+                        f"store {store!r}"
+                    )
+                store = Memory()
+            elif not isinstance(store, Memory):
+                raise ValueError(
+                    "source tracking (track_sources=True) is only supported "
+                    "for the in-memory Memory store, not for stores of type "
+                    f"{type(store).__name__}"
+                )
+            # Remember the requested mode before swapping in the guarding
+            # store wrapper; the superclass constructor below must see the
+            # guarded store so that the default context and every graph view
+            # are protected by the write guard.
+            self._track_sources: bool = True
+            self._source_tracker: Optional[SourceTracker] = SourceTracker(self, store)
+            store = self._source_tracker.guarded_store
+        else:
+            self._track_sources = False
+            self._source_tracker = None
+
         super(Dataset, self).__init__(store=store, identifier=None)
 
         if not self.store.graph_aware:
@@ -2522,20 +2595,51 @@ class Dataset(ConjunctiveGraph):
 
         # Serialises calls made through scoped views created with
         # :meth:`Dataset.scoped`; direct dataset access is not guarded.
-        self._scoped_view_lock = threading.RLock()
+        # A source-tracked dataset reuses the tracker lock so that scoped
+        # views, the two source write entry points and the tracked read
+        # entry points are all serialised together.
+        self._scoped_view_lock = (
+            self._source_tracker.lock
+            if self._source_tracker is not None
+            else threading.RLock()
+        )
+
+    @property
+    def track_sources(self) -> bool:
+        """Whether this dataset keeps track of the source of every quad."""
+        return self._track_sources
+
+    @property
+    def _tracker(self) -> SourceTracker:
+        """The source tracker, present only when tracking is enabled."""
+        assert self._source_tracker is not None, (
+            "source tracking is not enabled on this dataset"
+        )
+        return self._source_tracker
 
     def __str__(self) -> str:
-        pattern = (
-            "[a rdflib:Dataset;rdflib:storage " "[a rdflib:Store;rdfs:label '%s']]"
-        )
+        pattern = "[a rdflib:Dataset;rdflib:storage [a rdflib:Store;rdfs:label '%s']]"
         return pattern % self.store.__class__.__name__
 
-    # type error: Return type "Tuple[Type[Dataset], Tuple[Store, bool]]" of "__reduce__" incompatible with return type "Tuple[Type[Graph], Tuple[Store, IdentifiedNode]]" in supertype "ConjunctiveGraph"
-    # type error: Return type "Tuple[Type[Dataset], Tuple[Store, bool]]" of "__reduce__" incompatible with return type "Tuple[Type[Graph], Tuple[Store, IdentifiedNode]]" in supertype "Graph"
-    def __reduce__(self) -> Tuple[Type[Dataset], Tuple[Store, bool]]:  # type: ignore[override]
+    def __reduce__(self) -> Tuple[Any, Tuple[Any, ...]]:
+        if self._track_sources:
+            # Persist the unwrapped Memory store together with the source
+            # provenance; the guard and tracker are rebuilt on restore.
+            store = self._tracker.guarded_store.wrapped_store
+            tracker = self._tracker
+            provenance = (
+                {name: set(quads) for name, quads in tracker._source_quads.items()},
+                {quad: set(sources) for quad, sources in tracker._quad_sources.items()},
+            )
+            return (
+                _restore_tracked_dataset,
+                (store, self.identifier, self.default_context, provenance),
+            )
         return (type(self), (self.store, self.default_union))
 
-    def __getstate__(self) -> Tuple[Store, _ContextIdentifierType, _ContextType, bool]:
+    def __getstate__(
+        self,
+    ) -> Tuple[Store, _ContextIdentifierType, _ContextType, bool]:
         return self.store, self.identifier, self.default_context, self.default_union
 
     def __setstate__(
@@ -2636,21 +2740,19 @@ class Dataset(ConjunctiveGraph):
             self.store.add_graph(self.default_context)
         return self
 
-    def contexts(
-        self, triple: Optional[_TripleType] = None
-    ) -> Generator[_ContextType, None, None]:
-        default = False
-        for c in super(Dataset, self).contexts(triple):
-            default |= c.identifier == DATASET_DEFAULT_GRAPH_ID
-            yield c
-        if not default:
-            yield self.graph(DATASET_DEFAULT_GRAPH_ID)
-
-    graphs = contexts
-
-    # type error: Return type "Generator[Tuple[Node, Node, Node, Optional[Node]], None, None]" of "quads" incompatible with return type "Generator[Tuple[Node, Node, Node, Optional[Graph]], None, None]" in supertype "ConjunctiveGraph"
+    # type error: Return type "Iterator[Tuple[Node, Node, Node, Optional[Node]]]" of "quads" incompatible with the supertype generator signature.
     def quads(  # type: ignore[override]
         self, quad: Optional[_TripleOrQuadPatternType] = None
+    ) -> Iterator[_OptionalIdentifiedQuadType]:
+        # Regular function (no ``yield`` in the body) so the tracked branch
+        # can hand back the materialised snapshot iterator; a generator
+        # function would turn that ``return`` into an empty generator.
+        if self._track_sources:
+            return self._tracked_quads(quad)
+        return self._quads_base(quad)
+
+    def _quads_base(
+        self, quad: Optional[_TripleOrQuadPatternType]
     ) -> Generator[_OptionalIdentifiedQuadType, None, None]:
         for s, p, o, c in super(Dataset, self).quads(quad):
             # type error: Item "None" of "Optional[Graph]" has no attribute "identifier"
@@ -2660,12 +2762,231 @@ class Dataset(ConjunctiveGraph):
                 # type error: Item "None" of "Optional[Graph]" has no attribute "identifier"  [union-attr]
                 yield s, p, o, c.identifier  # type: ignore[union-attr]
 
+    def _tracked_quads(
+        self, quad: Optional[_TripleOrQuadPatternType]
+    ) -> Iterator[_OptionalIdentifiedQuadType]:
+        # A regular (non-generator) helper: the tracker materialises the
+        # quads under its lock, so iterating later never observes a
+        # concurrent write that started after this call.
+        return cast(Iterator[_OptionalIdentifiedQuadType], self._tracker.quads(quad))
+
     # type error: Return type "Generator[Tuple[Node, URIRef, Node, Optional[IdentifiedNode]], None, None]" of "__iter__" incompatible with return type "Generator[Tuple[IdentifiedNode, IdentifiedNode, Union[IdentifiedNode, Literal]], None, None]" in supertype "Graph"
     def __iter__(  # type: ignore[override]
         self,
-    ) -> Generator[_OptionalIdentifiedQuadType, None, None]:
+    ) -> Iterator[_OptionalIdentifiedQuadType]:
         """Iterates over all quads in the store"""
-        return self.quads((None, None, None, None))
+        return iter(self.quads((None, None, None, None)))
+
+    # ------------------------------------------------------------------
+    # Source tracking support
+    # ------------------------------------------------------------------
+    # When track_sources is enabled every mutation except the two dedicated
+    # source entry points is refused, and the read entry points present a
+    # snapshot taken during the call so results never observe concurrent
+    # writes.  The ``*_untracked`` aliases are bound directly to the base
+    # class functions (not via ``quads`` / ``contexts``, which would resolve
+    # back to the Dataset overrides defined below) so the source tracker
+    # keeps access to the unguarded base implementations.
+    quads_untracked = ConjunctiveGraph.quads
+    triples_untracked = ConjunctiveGraph.triples
+    contexts_untracked = ConjunctiveGraph.contexts
+    # remove_graph and parse are defined (or overridden) directly on
+    # Dataset below; capture them here before they are redefined with the
+    # tracked-aware guards.
+    _remove_graph_original = remove_graph
+    _parse_original = parse
+
+    def add(self, triple_or_quad: _TripleOrOptionalQuadType) -> Dataset:
+        if self._track_sources:
+            raise PermissionError(
+                "direct modifications are not allowed on a source-tracked "
+                "Dataset; use Dataset.replace_source() or "
+                "Dataset.update_source()"
+            )
+        return super(Dataset, self).add(triple_or_quad)
+
+    def addN(  # noqa: N802
+        self, quads: Iterable[_QuadType]
+    ) -> Dataset:
+        if self._track_sources:
+            raise PermissionError(
+                "direct modifications are not allowed on a source-tracked "
+                "Dataset; use Dataset.replace_source() or "
+                "Dataset.update_source()"
+            )
+        return super(Dataset, self).addN(quads)
+
+    def remove(  # type: ignore[override]
+        self, triple_or_quad: _TripleOrOptionalQuadType
+    ) -> Dataset:
+        if self._track_sources:
+            raise PermissionError(
+                "direct modifications are not allowed on a source-tracked "
+                "Dataset; use Dataset.replace_source() or "
+                "Dataset.update_source()"
+            )
+        return super(Dataset, self).remove(triple_or_quad)
+
+    def remove_graph(  # type: ignore[no-redef]
+        self: _DatasetT, g: Optional[Union[_ContextIdentifierType, _ContextType, str]]
+    ) -> _DatasetT:
+        if self._track_sources:
+            raise PermissionError(
+                "removing graphs is not allowed on a source-tracked Dataset; "
+                "use Dataset.replace_source() to retract a source"
+            )
+        return self._remove_graph_original(g)
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        if self._track_sources:
+            raise PermissionError(
+                "SPARQL updates are not allowed on a source-tracked "
+                "Dataset; use Dataset.update_source()"
+            )
+        return super(Dataset, self).update(*args, **kwargs)
+
+    def parse(  # type: ignore[no-redef]
+        self, *args: Any, **kwargs: Any
+    ) -> Graph:
+        if self._track_sources:
+            raise PermissionError(
+                "parsing directly into a source-tracked Dataset is not "
+                "allowed; use Dataset.replace_source()"
+            )
+        return self._parse_original(*args, **kwargs)
+
+    def triples(  # type: ignore[override]
+        self,
+        triple_or_quad: _TripleOrQuadSelectorType,
+        context: Optional[_ContextType] = None,
+    ) -> Iterator[_TripleOrTriplePathType]:
+        # Regular function (no ``yield``) so the tracked branch can return
+        # the materialised snapshot iterator; the untracked branch keeps the
+        # base class generator behaviour.
+        if self._track_sources:
+            return self._tracked_triples(triple_or_quad, context)
+        return super(Dataset, self).triples(triple_or_quad, context)
+
+    def _tracked_triples(
+        self,
+        triple_or_quad: _TripleOrQuadSelectorType,
+        context: Optional[_ContextType],
+    ) -> Iterator[_TripleOrTriplePathType]:
+        return iter(self._tracker.triples(triple_or_quad, context))
+
+    def contexts(  # type: ignore[override]
+        self, triple: Optional[_TripleType] = None
+    ) -> Iterator[_ContextType]:
+        # Regular function (no ``yield``) so the tracked branch can return
+        # the materialised snapshot iterator; the base behaviour lives in
+        # the separate :meth:`_contexts_base` generator.
+        if self._track_sources:
+            return self._tracked_contexts(triple)
+        return self._contexts_base(triple)
+
+    def _contexts_base(
+        self, triple: Optional[_TripleType]
+    ) -> Generator[_ContextType, None, None]:
+        default = False
+        for c in super(Dataset, self).contexts(triple):
+            default |= c.identifier == DATASET_DEFAULT_GRAPH_ID
+            yield c
+        if not default:
+            yield self.graph(DATASET_DEFAULT_GRAPH_ID)
+
+    def _tracked_contexts(
+        self, triple: Optional[_TripleType]
+    ) -> Iterator[_ContextType]:
+        return iter(self._tracker.contexts(triple))
+
+    graphs = contexts
+
+    def query(self, *args: Any, **kwargs: Any) -> query.Result:
+        if self._track_sources:
+            query_object = args[0] if args else kwargs.get("query_object")
+            return self._tracker.query(query_object)
+        return super(Dataset, self).query(*args, **kwargs)
+
+    def replace_source(self, name: str, data: Union[str, bytes]) -> None:
+        """Replace every quad asserted by source ``name`` with ``data``.
+
+        ``data`` is a TriG document (as :class:`str` or :class:`bytes`).
+        All statements previously attributed to ``name`` are withdrawn and
+        replaced by the statements parsed from ``data``.  If the document
+        contains no quads the source is withdrawn completely; quads that
+        other sources still assert remain untouched.
+
+        Blank nodes share identity across graphs within one document but
+        are independent between separate imports.  Named graph identifiers
+        must be :class:`~rdflib.term.URIRef`.
+
+        :param name: a non-empty source name.
+        :param data: the replacement TriG document.
+        :raises ValueError: if ``name`` is not a non-empty string, ``data``
+            is not valid TriG, or a named graph is not identified by a
+            :class:`~rdflib.term.URIRef`.
+        :returns: ``None`` on success.
+
+        .. versionadded:: 7.2
+        """
+        if not self._track_sources:
+            raise PermissionError(
+                "Dataset.replace_source() is only available on datasets "
+                "created with track_sources=True"
+            )
+        return self._tracker.replace_source(name, data)
+
+    def update_source(self, name: str, text: str) -> None:
+        """Apply one attributed SPARQL DELETE/INSERT update to source ``name``.
+
+        The update must be a single statement with a ``WHERE`` clause: a
+        ``DELETE``, an ``INSERT`` or an ``INSERT``/``DELETE`` pair sharing
+        one ``WHERE`` (including ``DELETE WHERE``).  ``WITH``, ``USING``,
+        ``USING NAMED``, ``FROM``, ``FROM NAMED`` and ``SERVICE`` are not
+        allowed, not even inside nested queries.
+
+        The ``WHERE`` clause is matched against the union of every source's
+        quads as they were before the update.  Template quads containing
+        unbound variables are skipped.  A ``DELETE`` only withdraws
+        statements attributed to ``name`` and an ``INSERT`` only adds
+        statements to ``name``; a source that has not been seen before may
+        still receive inserts.  When the same quad is both deleted and
+        inserted, the insert wins.
+
+        :param name: a non-empty source name.
+        :param text: the SPARQL update text.
+        :raises ValueError: if ``name`` is not a non-empty string, the
+            update text is not valid SPARQL, the update kind is not one of
+            the accepted ones, a forbidden clause is used, or a named graph
+            would not be identified by a :class:`~rdflib.term.URIRef`.
+        :returns: ``None`` on success.  On failure no source statement is
+            changed.
+
+        .. versionadded:: 7.2
+        """
+        if not self._track_sources:
+            raise PermissionError(
+                "Dataset.update_source() is only available on datasets "
+                "created with track_sources=True"
+            )
+        return self._tracker.update_source(name, text)
+
+    def sources_for(self, quad: _TripleOrQuadSelectorType) -> Set[str]:
+        """Return the names of the sources asserting ``quad``.
+
+        A triple is treated as a quad in the default graph.  The fourth
+        element of a quad is ``None`` (or omitted) for the default graph
+        and otherwise a graph identifier or graph.  An empty set is
+        returned when no source asserts the quad.
+
+        .. versionadded:: 7.2
+        """
+        if not self._track_sources:
+            raise PermissionError(
+                "Dataset.sources_for() is only available on datasets "
+                "created with track_sources=True"
+            )
+        return self._tracker.sources_for(quad)
 
     def scoped(
         self: _DatasetT,
@@ -2703,7 +3024,12 @@ class Dataset(ConjunctiveGraph):
         from rdflib.plugins.sparql.scoped import ScopedDatasetView
         from rdflib.plugins.stores.memory import Memory
 
-        if not isinstance(self.store, Memory):
+        # A source-tracked dataset exposes a GuardedMemory wrapper around
+        # the in-memory Memory store, which is equally supported.
+        if not isinstance(self.store, Memory) and not (
+            self._track_sources
+            and isinstance(self._tracker.guarded_store.wrapped_store, Memory)
+        ):
             raise ValueError(
                 "scoped views are only supported for in-memory datasets, "
                 f"not for stores of type {type(self.store).__name__}"
@@ -2860,7 +3186,7 @@ class UnSupportedAggregateOperation(Exception):  # noqa: N818
         pass
 
     def __str__(self) -> str:
-        return "This operation is not supported by ReadOnlyGraphAggregate " "instances"
+        return "This operation is not supported by ReadOnlyGraphAggregate instances"
 
 
 class ReadOnlyGraphAggregate(ConjunctiveGraph):
@@ -3041,7 +3367,10 @@ class ReadOnlyGraphAggregate(ConjunctiveGraph):
 
     # type error: Signature of "bind" incompatible with supertype "Graph"
     def bind(  # type: ignore[override]
-        self, prefix: Optional[str], namespace: Any, override: bool = True  # noqa: F811
+        self,
+        prefix: Optional[str],
+        namespace: Any,  # noqa: F811
+        override: bool = True,
     ) -> NoReturn:
         raise UnSupportedAggregateOperation()
 
