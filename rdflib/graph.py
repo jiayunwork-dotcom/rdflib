@@ -1365,6 +1365,11 @@ class Graph(Node):
         :param args:
            Additional arguments to pass to the
            :class:`~rdflib.serializer.Serializer` that will be used.
+           The ``"trig"`` format accepts ``preserve_empty_graphs=True``,
+           which writes an explicit empty graph block for every empty
+           named graph so that it survives a parse round-trip. This is
+           only supported for graphs using the default Memory store and
+           requires ``destination`` and ``encoding`` to be omitted.
         :return: The serialized graph if ``destination`` is `None`. The
             serialized graph is returned as `str` if no encoding is specified,
             and as `bytes` if an encoding is specified.
@@ -1374,6 +1379,28 @@ class Graph(Node):
             ``destination`` is not `None`.
         :rtype: :class:`~rdflib.graph.Graph` if ``destination`` is not `None`.
         """
+
+        preserve_empty_graphs = args.pop("preserve_empty_graphs", False)
+        if preserve_empty_graphs:
+            if format != "trig":
+                raise ValueError(
+                    "preserve_empty_graphs=True is only supported for the 'trig' format"
+                )
+            if destination is not None:
+                raise ValueError(
+                    "preserve_empty_graphs=True does not support the 'destination' argument"
+                )
+            if encoding is not None:
+                raise ValueError(
+                    "preserve_empty_graphs=True does not support the 'encoding' argument"
+                )
+            from rdflib.plugins.stores.memory import Memory
+
+            if not isinstance(self.store, Memory):
+                raise ValueError(
+                    "preserve_empty_graphs=True requires the default Memory store"
+                )
+            args["preserve_empty_graphs"] = True
 
         # if base is not given as attribute use the base set for the graph
         if base is None:
@@ -2589,6 +2616,14 @@ class Dataset(ConjunctiveGraph):
         will be added to the default graph
         (i.e. :attr:`.Dataset.default_context`).
 
+        With ``format="trig"`` the keyword argument
+        ``preserve_empty_graphs=True`` is supported: empty named graphs in
+        the document are then added to the dataset as well, and the whole
+        document is imported atomically, i.e. the dataset is left unchanged
+        when parsing fails. This requires the default Memory store and the
+        document given as ``data`` in the form of :class:`str` or UTF-8
+        encoded :class:`bytes`; any other usage raises :class:`ValueError`.
+
         .. caution::
 
            This method can access directly or indirectly requested network or
@@ -2610,6 +2645,21 @@ class Dataset(ConjunctiveGraph):
         that do not support named graphs will be loaded into the default graph
         (i.e. :attr:`.Dataset.default_context`).
         """
+
+        preserve_empty_graphs = args.pop("preserve_empty_graphs", False)
+        if preserve_empty_graphs:
+            from rdflib.plugins.parsers.trig import parse_trig_preserve_empty
+
+            return parse_trig_preserve_empty(
+                self,
+                source=source,
+                publicID=publicID,
+                format=format,
+                location=location,
+                file=file,
+                data=data,
+                extra_args=args,
+            )
 
         c = ConjunctiveGraph.parse(
             self, source, publicID, format, location, file, data, **args

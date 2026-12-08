@@ -23,6 +23,10 @@ class TrigSerializer(TurtleSerializer):
 
     def __init__(self, store: Union[Graph, ConjunctiveGraph]):
         self.default_context: Optional[Node]
+        # Whether empty named graphs are written out as explicit empty
+        # graph blocks. Set via the ``preserve_empty_graphs`` keyword
+        # argument of :meth:`serialize`.
+        self._preserve_empty_graphs = False
         if store.context_aware:
             if TYPE_CHECKING:
                 assert isinstance(store, ConjunctiveGraph)
@@ -39,7 +43,7 @@ class TrigSerializer(TurtleSerializer):
     def preprocess(self) -> None:
         for context in self.contexts:
             # do not write unnecessary prefix (ex: for an empty default graph)
-            if len(context) == 0:
+            if len(context) == 0 and not self._preserve_empty_graphs:
                 continue
             self.store = context
             # Don't generate a new prefix for a graph URI if one already exists
@@ -61,15 +65,28 @@ class TrigSerializer(TurtleSerializer):
             Tuple[List[_SubjectType], Dict[_SubjectType, bool]],
         ] = {}
 
+    def _graph_label(self, context: _ContextType) -> str:
+        """Return the label used for a named graph block."""
+        identifier = context.identifier
+        if isinstance(identifier, BNode):
+            return identifier.n3()
+        # Show the full graph URI if a prefix for it doesn't already exist
+        iri = self.getQName(identifier, False)
+        if iri is None:
+            iri = identifier.n3()
+        return iri
+
     def serialize(
         self,
         stream: IO[bytes],
         base: Optional[str] = None,
         encoding: Optional[str] = None,
         spacious: Optional[bool] = None,
+        preserve_empty_graphs: bool = False,
         **kwargs: Any,
     ) -> None:
         self.reset()
+        self._preserve_empty_graphs = preserve_empty_graphs
         self.stream = stream
         # if base is given here, use that, if not and a base is set for the graph use that
         if base is not None:
@@ -86,25 +103,27 @@ class TrigSerializer(TurtleSerializer):
 
         firstTime = True
         for store, (ordered_subjects, subjects) in self._contexts.items():
-            if not ordered_subjects:
-                continue
-
             self._serialized = {}
             self.store = store
             self._subjects = subjects
 
+            if not ordered_subjects:
+                if (
+                    self._preserve_empty_graphs
+                    and self.default_context
+                    and store.identifier != self.default_context
+                ):
+                    # Write an explicit empty graph block so that the empty
+                    # named graph survives a parse round-trip. The default
+                    # graph is still written as the default graph, i.e. it
+                    # is omitted here when empty.
+                    self.write(self.indent() + "\n%s {\n}\n" % self._graph_label(store))
+                continue
+
             if self.default_context and store.identifier == self.default_context:
                 self.write(self.indent() + "\n{")
             else:
-                iri: Optional[str]
-                if isinstance(store.identifier, BNode):
-                    iri = store.identifier.n3()
-                else:
-                    # Show the full graph URI if a prefix for it doesn't already exist
-                    iri = self.getQName(store.identifier, False)
-                    if iri is None:
-                        iri = store.identifier.n3()
-                self.write(self.indent() + "\n%s {" % iri)
+                self.write(self.indent() + "\n%s {" % self._graph_label(store))
 
             self.depth += 1
             for subject in ordered_subjects:
